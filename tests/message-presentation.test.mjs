@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { formatMessageDate, messageListPlayer } from '../src/message-presentation.js';
+import { formatMessageAge, formatMessageDate, messageListPlayer } from '../src/message-presentation.js';
 
 test('Sony string milliseconds display the same date as numeric milliseconds', () => {
     assert.equal(formatMessageDate('1793379678000'), new Date(1793379678000).toLocaleString());
@@ -11,6 +11,16 @@ test('ISO dates work and missing or invalid dates do not display Invalid Date', 
     assert.equal(formatMessageDate('2026-11-27T00:00:00Z'), new Date('2026-11-27T00:00:00Z').toLocaleString());
     for (const value of [undefined, null, '', ' ', 'invalid', Infinity, {}, '999999999999999999999'])
         assert.equal(formatMessageDate(value), '');
+});
+test('recent messages show the local calendar day count up to six days', () => {
+    const now = new Date(2026, 11, 9, 10);
+    assert.equal(formatMessageAge(new Date(2026, 11, 9, 9).getTime(), 'ru', now), 'сегодня');
+    assert.equal(formatMessageAge(new Date(2026, 11, 8, 23).getTime(), 'ru', now), '1 день назад');
+    assert.equal(formatMessageAge(new Date(2026, 11, 3, 9).getTime(), 'ru', now), '6 дней назад');
+    const weekAgo = new Date(2026, 11, 2, 9);
+    assert.equal(formatMessageAge(weekAgo.getTime(), 'ru', now), '');
+    const future = new Date(2026, 11, 10, 9);
+    assert.equal(formatMessageAge(future.getTime(), 'ru', now), '');
 });
 test('direct messages prefer Friends profile image and current participant presence', () => {
     const chat = { id: 'thread', members: [{ id: 'me' }, { id: 'other', avatar: 'photo', status: 'online' }] };

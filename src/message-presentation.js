@@ -1,15 +1,31 @@
-export function formatMessageDate(value, locale) {
+function parseMessageDate(value) {
     if (value === null || value === undefined || value === "")
-        return "";
+        return undefined;
     if (typeof value !== "string" && typeof value !== "number")
-        return "";
+        return undefined;
     const input = typeof value === "string" ? value.trim() : value;
     if (input === "")
-        return "";
+        return undefined;
     // Sony sends Unix milliseconds as a string, which Date otherwise treats as calendar text.
     const timestamp = typeof input === "string" && /^-?\d+(?:\.\d+)?$/.test(input) ? Number(input) : input;
     const date = new Date(timestamp);
-    return Number.isFinite(date.getTime()) ? date.toLocaleString(locale) : "";
+    return Number.isFinite(date.getTime()) ? date : undefined;
+}
+
+export function formatMessageDate(value, locale) {
+    return parseMessageDate(value)?.toLocaleString(locale) ?? "";
+}
+
+export function formatMessageAge(value, locale, now = new Date()) {
+    const date = parseMessageDate(value);
+    if (!date || date > now)
+        return "";
+    // Compare local calendar dates so daylight saving changes do not affect the day count.
+    const calendarDay = time => Date.UTC(time.getFullYear(), time.getMonth(), time.getDate());
+    const daysAgo = (calendarDay(now) - calendarDay(date)) / 86_400_000;
+    if (daysAgo < 7)
+        return new Intl.RelativeTimeFormat(locale, { numeric: daysAgo === 0 ? "auto" : "always" }).format(-daysAgo, "day");
+    return "";
 }
 
 export function messageParticipant(member, profiles) {
