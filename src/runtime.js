@@ -1315,6 +1315,7 @@ const api = {
     },
     search: callable("search"),
     relationships: callable("relationships"),
+    addFriend: callable("add_friend"),
     inbox: callable("inbox"),
     createChat: callable("create_chat"),
     messages: callable("messages"),
@@ -1474,6 +1475,7 @@ const rowStyles = `
   .psn-social-group h3 span { margin-left: 6px; color: #b8c0ca; font-weight: 400; }
   .psn-social-group > .psn-social-row + .psn-social-row { margin-block-start: 6px; }
   .psn-social-entry { box-sizing: border-box; padding: 6px !important; background: #25282c; border-radius: 4px; width: 100%; min-width: 0; min-height: 48px; color: #f8f9fa; }
+  .psn-social-row-with-action { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px; padding-inline-end: 6px; background: #25282c; border-radius: 4px; }
   .psn-social-entry:is(:focus, :focus-visible, .gpfocus) { background: #353d36; outline: 2px solid #78cf45; outline-offset: -2px; }
   .psn-social-player { display: flex; gap: 7px; align-items: center; min-width: 0; width: 100%; text-align: left; }
   .psn-social-player-avatar { width: 36px; height: 36px; flex: 0 0 36px; display: grid; place-items: center; position: relative; border-radius: 50%; background: #414846; color: #fff; font-size: 16px; font-weight: 700; }
@@ -1573,7 +1575,7 @@ function PartyMemberRow({ player, action }) {
                     (player.detail ? t(player.detail) : undefined) ?? [t(playerPresence(player)), player.game].filter(Boolean).join(" · "))),
             action));
 }
-function PlayerRow({ player, detail, action, disabled }) {
+function PlayerRow({ player, detail, action, secondaryAction, disabled }) {
     const presence = t(playerPresence(player));
     const content = SP_REACT.createElement("span", { className: "psn-social-player" },
         player.avatarPlayers ? SP_REACT.createElement(GroupAvatar, { players: player.avatarPlayers }) :
@@ -1582,9 +1584,12 @@ function PlayerRow({ player, detail, action, disabled }) {
             player.fullName && SP_REACT.createElement("span", { className: "psn-social-player-subtitle", title: player.name }, player.name),
             SP_REACT.createElement("strong", { title: player.fullName ?? player.name }, player.fullName ?? player.name),
             SP_REACT.createElement("span", { className: "psn-social-player-subtitle" }, detail ?? [presence, player.game].filter(Boolean).join(" · "))));
-    return SP_REACT.createElement("div", { className: "psn-social-row" }, action
+    const entry = action
         ? SP_REACT.createElement(DFL.DialogButton, { className: "psn-social-entry", onClick: action, disabled: disabled }, content)
-        : SP_REACT.createElement("div", { className: "psn-social-entry" }, content));
+        : SP_REACT.createElement("div", { className: "psn-social-entry" }, content);
+    if (secondaryAction)
+        return SP_REACT.createElement(DFL.Focusable, { className: "psn-social-row psn-social-row-with-action", "flow-children": "row" }, entry, secondaryAction);
+    return SP_REACT.createElement("div", { className: "psn-social-row" }, entry);
 }
 function Dialog({ closeModal, title, children }) {
     return SP_REACT.createElement(WideModal, { closeModal: closeModal },
@@ -1834,22 +1839,48 @@ function ChatIcon({ label, disabled, onClick, inline, children }) {
             SP_REACT.createElement("title", null, label),
             children));
 }
-function SearchDialog({ openChat, closeModal }) {
+function SearchDialog({ openChat, session, closeModal }) {
     const { run, busy, error } = useTask();
     const [query, setQuery] = SP_REACT.useState("");
     const [results, setResults] = SP_REACT.useState();
+    const [searching, setSearching] = SP_REACT.useState(false);
+    const [relationships, setRelationships] = SP_REACT.useState({});
+    const friends = new Set(session.friends.map(friend => friend.id));
     return SP_REACT.createElement(Dialog, { title: t("Search PlayStation Network"), closeModal: closeModal },
         SP_REACT.createElement(DFL.TextField, { label: t("Online ID"), value: query, disabled: busy, onChange: event => setQuery(event.currentTarget.value) }),
         SP_REACT.createElement(DFL.DialogButton, { disabled: busy || !query.trim(), onClick: () => void run(async () => {
-                setResults(await api.search(query.trim()));
+                setSearching(true);
+                setResults(undefined);
+                try {
+                    setResults(await api.search(query.trim()));
+                }
+                finally {
+                    setSearching(false);
+                }
             }) }, t("Search")),
-        busy && SP_REACT.createElement("div", { role: "status" }, t("Searching…")),
+        busy && SP_REACT.createElement("div", { role: "status" }, t(searching ? "Searching…" : "Working…")),
         error && SP_REACT.createElement("div", { role: "alert" }, error),
         results?.length === 0 && SP_REACT.createElement("div", null, t("No players found.")),
-        results?.map(player => SP_REACT.createElement(PlayerRow, { key: player.id, player: player, disabled: busy, action: () => {
-                closeModal?.();
-                openChat(player);
-            } })));
+        results?.map(player => {
+            const self = player.id === session.me.id;
+            const relationship = relationships[player.id];
+            const canAdd = !self && !relationship && !friends.has(player.id);
+            return SP_REACT.createElement(PlayerRow, { key: player.id, player, disabled: busy,
+                detail: relationship ? SP_REACT.createElement("span", { role: "status" },
+                    t(relationship === "friend" ? "Already friends" : "Friend request sent")) : undefined,
+                action: self ? undefined : () => {
+                    closeModal?.();
+                    openChat(player);
+                },
+                secondaryAction: canAdd && SP_REACT.createElement(ChatIcon, {
+                    label: t("Add {player} as a friend", { player: player.name }), disabled: busy, onClick: () => void run(async () => {
+                        const updated = await api.addFriend(player.id);
+                        setRelationships(previous => ({ ...previous, [player.id]: updated }));
+                    }) },
+                    SP_REACT.createElement("circle", { cx: "8", cy: "7", r: "3" }),
+                    SP_REACT.createElement("path", { d: "M2 20v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2m3-12h5m-2.5-2.5v5" })),
+            });
+        }));
 }
 function InviteDialog({ party, friends, closeModal }) {
     const { run, busy, error } = useTask();
@@ -2096,7 +2127,7 @@ function SocialPanel({ initialTab = "Friends", settingsOnOpen = false, onOpenPar
                                 void run(() => loadTab(next));
                         } })),
                     SP_REACT.createElement(HeaderButton, { label: "Manage friends", className: "psn-social-action-start", disabled: busy, onClick: () => DFL.showModal(SP_REACT.createElement(RelationshipsDialog, null)) }),
-                    SP_REACT.createElement(HeaderButton, { label: "Search", disabled: busy, onClick: () => DFL.showModal(SP_REACT.createElement(SearchDialog, { openChat: messagePlayer })) }),
+                    SP_REACT.createElement(HeaderButton, { label: "Search", disabled: busy, onClick: () => DFL.showModal(SP_REACT.createElement(SearchDialog, { openChat: messagePlayer, session })) }),
                     SP_REACT.createElement(HeaderButton, { label: "Refresh", disabled: busy, onClick: () => void run(() => loadTab(tab)) }),
                     SP_REACT.createElement(HeaderButton, { label: "Settings", onClick: openSettings })),
                 error && tab !== "Parties" && SP_REACT.createElement("div", { className: "psn-social-header-alert", role: "alert" }, error),
