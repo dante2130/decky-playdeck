@@ -1,39 +1,47 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { formatMessageAge, formatMessageDate, messageListPlayer } from '../src/message-presentation.js';
+import { conversationMessageRows, messageListPlayer } from '../src/message-presentation.js';
 
-test('Sony string milliseconds display the same date as numeric milliseconds', () => {
-    assert.equal(formatMessageDate('1793379678000'), new Date(1793379678000).toLocaleString());
-    assert.equal(formatMessageDate(1793379678000), formatMessageDate('1793379678000'));
-    assert.equal(formatMessageDate(' 1793379678000 '), formatMessageDate(1793379678000));
-});
-test('ISO dates work and missing or invalid dates do not display Invalid Date', () => {
-    assert.equal(formatMessageDate('2026-11-27T00:00:00Z'), new Date('2026-11-27T00:00:00Z').toLocaleString());
-    for (const value of [undefined, null, '', ' ', 'invalid', Infinity, {}, '999999999999999999999'])
-        assert.equal(formatMessageDate(value), '');
-});
-test('message age changes at local midnight and stops at seven calendar days', () => {
-    const message = new Date(2026, 11, 31, 23, 59).getTime();
-    const now = new Date(2027, 0, 1);
-    assert.equal(formatMessageAge(message, 'ru', new Date(now.getTime() - 1)), 'Недавно');
-    assert.equal(formatMessageAge(message, 'ru', now), '1 день назад');
-    const twoDaysAgo = new Date(2026, 11, 30, 23, 59).getTime();
-    assert.equal(formatMessageAge(twoDaysAgo, 'ru', now), '2 дня назад');
-    assert.equal(formatMessageAge(new Date(2026, 11, 26).getTime(), 'ru', now), '6 дней назад');
-    assert.equal(formatMessageAge(new Date(2026, 11, 25, 23, 59).getTime(), 'ru', now), '');
-    assert.equal(formatMessageAge(now.getTime() + 1, 'ru', now), '');
-    assert.equal(formatMessageAge('invalid', 'ru', now), '');
-    assert.equal(formatMessageAge(now.getTime(), 'en', now), 'Recently');
-    assert.equal(formatMessageAge(now.getTime(), 'uk', now), 'Нещодавно');
-    assert.equal(formatMessageAge(twoDaysAgo, 'uk', now), '2 дні тому');
+test('message rows preserve order and label each local day once across midnight', () => {
+    const first = new Date(2026, 11, 31, 21, 12, 3);
+    const lastYesterday = new Date(2026, 11, 31, 23, 59, 59);
+    const midnight = new Date(2027, 0, 1, 0, 0);
+    const later = new Date(2027, 0, 1, 0, 5, 12);
+    const messages = [first.getTime(), String(lastYesterday.getTime()), midnight.toISOString(), later.getTime()]
+        .map(date => ({ date }));
+    const rows = conversationMessageRows(messages, 'ru', later);
+    assert.deepEqual(rows.map(row => row.item), messages);
+    assert.deepEqual(rows.map(row => row.dayLabel), [
+        first.toLocaleDateString('ru', { dateStyle: 'long' }), undefined, 'Недавно', undefined,
+    ]);
+    assert.deepEqual(rows.map(row => row.time), [first, lastYesterday, midnight, later]
+        .map(date => date.toLocaleTimeString('ru')));
+    const beforeMidnight = conversationMessageRows(messages.slice(0, 2), 'ru', lastYesterday);
+    assert.equal(beforeMidnight[0].dayLabel, 'Недавно');
 });
 
-test('message age counts calendar days across spring and autumn clock changes', () => {
-    const spring = new Date(2026, 2, 30);
-    assert.equal(formatMessageAge(new Date(2026, 2, 29).getTime(), 'ru', spring), '1 день назад');
-    const autumn = new Date(2026, 9, 26, 23);
-    assert.equal(formatMessageAge(new Date(2026, 9, 25).getTime(), 'ru', autumn), '1 день назад');
+test('today keeps the existing translations and older days have localized dates', () => {
+    const today = new Date(2026, 11, 9, 12);
+    const old = new Date(2026, 9, 25, 23);
+    for (const [locale, label] of [['en', 'Recently'], ['uk', 'Нещодавно']]) {
+        const [older, recent] = conversationMessageRows([{ date: old.toISOString() }, { date: today.getTime() }], locale, today);
+        assert.equal(older.dayLabel, old.toLocaleDateString(locale, { dateStyle: 'long' }));
+        assert.equal(recent.dayLabel, label);
+    }
 });
+
+test('invalid timestamps have no time or divider and do not split a day', () => {
+    const values = [undefined, null, '', ' ', 'invalid', Infinity, {}, '999999999999999999999'];
+    const undated = values.map(date => ({ date }));
+    const now = new Date(2026, 2, 29, 22);
+    const messages = [{ date: String(now.getTime()) }, ...undated, { date: now.toISOString() }];
+    const rows = conversationMessageRows(messages, 'en', now);
+    assert.deepEqual(rows.slice(1, -1), undated.map(item => ({ item })));
+    assert.equal(rows[0].dayLabel, 'Recently');
+    assert.equal(rows.at(-1).dayLabel, undefined);
+    assert.equal(rows.at(-1).time, rows[0].time);
+});
+
 test('direct messages prefer Friends profile image and current participant presence', () => {
     const chat = { id: 'thread', members: [{ id: 'me' }, { id: 'other', avatar: 'photo', status: 'online' }] };
     const result = messageListPlayer(chat, 'me', [{ id: 'other', avatar: 'old', status: 'offline' }], 'Other');

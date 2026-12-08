@@ -12,28 +12,30 @@ function parseMessageDate(value) {
     return Number.isFinite(date.getTime()) ? date : undefined;
 }
 
-export function formatMessageDate(value, locale) {
-    return parseMessageDate(value)?.toLocaleString(locale) ?? "";
-}
-
 const recentMessageLabels = { en: "Recently", ru: "Недавно", uk: "Нещодавно" };
 
 function localCalendarDay(date) {
-    // Map the local date to UTC midnight so daylight saving cannot change the day count.
-    const day = new Date(0);
-    return day.setUTCFullYear(date.getFullYear(), date.getMonth(), date.getDate());
+    return date.toDateString();
 }
 
-export function formatMessageAge(value, locale, now = new Date()) {
-    const date = parseMessageDate(value);
-    if (!date || date > now)
-        return "";
-    const daysAgo = (localCalendarDay(now) - localCalendarDay(date)) / 86_400_000;
-    if (!(daysAgo >= 0 && daysAgo < 7))
-        return "";
-    return daysAgo === 0
-        ? recentMessageLabels[locale] ?? recentMessageLabels.en
-        : new Intl.RelativeTimeFormat(locale).format(-daysAgo, "day");
+export function conversationMessageRows(messages, locale, now = new Date()) {
+    const today = localCalendarDay(now);
+    let previousDay;
+    return messages.map(item => {
+        const date = parseMessageDate(item.date);
+        if (!date)
+            return { item };
+
+        const day = localCalendarDay(date);
+        let dayLabel;
+        if (day !== previousDay) {
+            dayLabel = day === today
+                ? recentMessageLabels[locale] ?? recentMessageLabels.en
+                : date.toLocaleDateString(locale, { dateStyle: "long" });
+            previousDay = day;
+        }
+        return { item, dayLabel, time: date.toLocaleTimeString(locale) };
+    });
 }
 
 export function messageParticipant(member, profiles) {
