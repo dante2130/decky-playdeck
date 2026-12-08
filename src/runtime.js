@@ -1,5 +1,5 @@
 import { attachPlayback } from "./attachment-playback.js";
-import { formatMessageDate, messageListPlayer, messageParticipant, scrollConversationHistory, createConversationParty } from "./message-presentation.js";
+import { formatMessageAge, formatMessageDate, messageListPlayer, messageParticipant, scrollConversationHistory, createConversationParty } from "./message-presentation.js";
 import { installPartyBadge } from "./party-badge.js";
 import { installSteamMainMenuEntry } from "./steam-main-menu.js";
 import { partyMemberPresentation, bridgePeerState, partySpeakingMembers, readVoiceConnectionMode } from "./party-presentation.js";
@@ -1760,6 +1760,7 @@ function Conversation({ me, title, chat, profiles = [], onOpenParty, closeModal,
     }, [messages]);
     return SP_REACT.createElement(WideModal, { closeModal: closeModal, fullWidth: true },
         SP_REACT.createElement(DFL.Focusable, { "flow-children": "column", onButtonDown: pageHistory, actionDescriptionMap: { 5: t("Older messages"), 6: t("Newer messages") }, style: { width: "100%", minWidth: 0, boxSizing: "border-box", height: "min(510px, 70vh)", display: "flex", flexDirection: "column", gap: 8 } },
+            SP_REACT.createElement("style", null, rowStyles),
             SP_REACT.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 } },
                 SP_REACT.createElement("h2", { style: { margin: 0 } }, title),
                 SP_REACT.createElement(DFL.Focusable, { "flow-children": "row", style: { display: "flex", gap: 6 } },
@@ -1777,6 +1778,7 @@ function Conversation({ me, title, chat, profiles = [], onOpenParty, closeModal,
                 messages.map((item, index) => {
                     const mine = item.sender === me;
                     const date = formatMessageDate(item.date, locale.language);
+                    const age = formatMessageAge(item.date, locale.language);
                     const member = chat.members.find(player => player.id === item.sender);
                     const sender = messageParticipant({ id: item.sender, name: item.name ?? member?.name ?? t("Player"),
                         avatar: member?.avatar ?? item.avatar,
@@ -1796,7 +1798,9 @@ function Conversation({ me, title, chat, profiles = [], onOpenParty, closeModal,
                                     overflowWrap: "anywhere", whiteSpace: "pre-wrap",
                                 } }, item.text ?? (!item.attachments?.length ? t("Attachment or system message") : null),
                                 Boolean(item.attachments?.length) && SP_REACT.createElement(MessageAttachments, { chat, message: item })),
-                            date && SP_REACT.createElement("small", { style: { color: "#c3cad1" } }, date)),
+                            date && SP_REACT.createElement("small", { style: { color: "#c3cad1", display: "flex", flexWrap: "wrap", columnGap: 8 } },
+                                SP_REACT.createElement("span", null, date),
+                                age && SP_REACT.createElement("span", null, age))),
                         mine && avatar);
                 })),
             error && SP_REACT.createElement("div", { role: "alert" }, error),
