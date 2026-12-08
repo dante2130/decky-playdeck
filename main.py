@@ -94,7 +94,7 @@ def request(url, method="GET", headers=None, body=None, redirect=False):
         if redirect and error.code in (302, 303):
             return error.headers.get("Location", "")
         code = None
-        if url.startswith(PARTIES + "/") and error.code in (400, 409):
+        if url.startswith((PARTIES + "/", USERS + "/me/friends/")) and error.code in (400, 409):
             try:
                 candidate = json.loads(error.read(8192))["error"]["code"]
                 if re.fullmatch(r"[0-9]{1,12}", str(candidate)):
@@ -451,6 +451,26 @@ class Plugin:
         })
         domains = result.get("domainResponses") or [{}]
         return [player(row["socialMetadata"]) for row in domains[0].get("results", []) if row.get("socialMetadata", {}).get("accountId")]
+
+    async def add_friend(self, account):
+        if not isinstance(account, str) or not re.fullmatch(r"[0-9]{1,20}", account):
+            raise ValueError("Invalid PlayStation account ID.")
+        url = f"{USERS}/me/friends/{account}"
+        try:
+            await self._api(url, "POST", {"requestMessage": ""})
+        except PsnError as error:
+            if error.status != 409:
+                raise
+            try:
+                relation = (await self._api(f"{url}/summary")).get("friendRelation")
+            except (OSError, ValueError):
+                raise error from None
+            if relation == "friend":
+                return "friend"
+            if relation == "requesting":
+                return "sent"
+            raise
+        return "sent"
 
     async def relationships(self, blocked):
         path, key = ("blocks", "blockList") if blocked else ("friends/receivedRequests", "receivedRequests")
