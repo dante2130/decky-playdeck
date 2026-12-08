@@ -1719,6 +1719,8 @@ function Conversation({ me, title, chat, profiles = [], onOpenParty, closeModal,
     const { run, busy, error, locale } = useTask();
     const voice = useSharedPartyVoice();
     const [createdParty, setCreatedParty] = SP_REACT.useState();
+    const [, updateMessageAges] = SP_REACT.useReducer(revision => revision + 1, 0);
+    const now = new Date();
     function openParty() {
         closeModal?.();
         if (onOpenParty) onOpenParty();
@@ -1755,6 +1757,20 @@ function Conversation({ me, title, chat, profiles = [], onOpenParty, closeModal,
     }
     SP_REACT.useEffect(() => { void run(refresh); }, []);
     SP_REACT.useEffect(() => {
+        let timer;
+        function scheduleMidnightUpdate() {
+            const current = new Date();
+            const midnight = new Date(current);
+            midnight.setHours(24, 0, 0, 0);
+            timer = setTimeout(() => {
+                updateMessageAges();
+                scheduleMidnightUpdate();
+            }, midnight.getTime() - current.getTime());
+        }
+        scheduleMidnightUpdate();
+        return () => clearTimeout(timer);
+    }, []);
+    SP_REACT.useEffect(() => {
         if (history.current)
             history.current.scrollTop = history.current.scrollHeight;
     }, [messages]);
@@ -1778,7 +1794,7 @@ function Conversation({ me, title, chat, profiles = [], onOpenParty, closeModal,
                 messages.map((item, index) => {
                     const mine = item.sender === me;
                     const date = formatMessageDate(item.date, locale.language);
-                    const age = formatMessageAge(item.date, locale.language);
+                    const age = formatMessageAge(item.date, locale.language, now);
                     const member = chat.members.find(player => player.id === item.sender);
                     const sender = messageParticipant({ id: item.sender, name: item.name ?? member?.name ?? t("Player"),
                         avatar: member?.avatar ?? item.avatar,
@@ -1798,9 +1814,8 @@ function Conversation({ me, title, chat, profiles = [], onOpenParty, closeModal,
                                     overflowWrap: "anywhere", whiteSpace: "pre-wrap",
                                 } }, item.text ?? (!item.attachments?.length ? t("Attachment or system message") : null),
                                 Boolean(item.attachments?.length) && SP_REACT.createElement(MessageAttachments, { chat, message: item })),
-                            date && SP_REACT.createElement("small", { style: { color: "#c3cad1", display: "flex", flexWrap: "wrap", columnGap: 8 } },
-                                SP_REACT.createElement("span", null, date),
-                                age && SP_REACT.createElement("span", null, age))),
+                            date && SP_REACT.createElement("small", { style: { color: "#c3cad1" } },
+                                age ? `${date} · ${age}` : date)),
                         mine && avatar);
                 })),
             error && SP_REACT.createElement("div", { role: "alert" }, error),

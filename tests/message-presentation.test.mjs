@@ -12,15 +12,27 @@ test('ISO dates work and missing or invalid dates do not display Invalid Date', 
     for (const value of [undefined, null, '', ' ', 'invalid', Infinity, {}, '999999999999999999999'])
         assert.equal(formatMessageDate(value), '');
 });
-test('recent messages show the local calendar day count up to six days', () => {
-    const now = new Date(2026, 11, 9, 10);
-    assert.equal(formatMessageAge(new Date(2026, 11, 9, 9).getTime(), 'ru', now), 'сегодня');
-    assert.equal(formatMessageAge(new Date(2026, 11, 8, 23).getTime(), 'ru', now), '1 день назад');
-    assert.equal(formatMessageAge(new Date(2026, 11, 3, 9).getTime(), 'ru', now), '6 дней назад');
-    const weekAgo = new Date(2026, 11, 2, 9);
-    assert.equal(formatMessageAge(weekAgo.getTime(), 'ru', now), '');
-    const future = new Date(2026, 11, 10, 9);
-    assert.equal(formatMessageAge(future.getTime(), 'ru', now), '');
+test('message age changes at local midnight and stops at seven calendar days', () => {
+    const message = new Date(2026, 11, 31, 23, 59).getTime();
+    const now = new Date(2027, 0, 1);
+    assert.equal(formatMessageAge(message, 'ru', new Date(now.getTime() - 1)), 'Недавно');
+    assert.equal(formatMessageAge(message, 'ru', now), '1 день назад');
+    const twoDaysAgo = new Date(2026, 11, 30, 23, 59).getTime();
+    assert.equal(formatMessageAge(twoDaysAgo, 'ru', now), '2 дня назад');
+    assert.equal(formatMessageAge(new Date(2026, 11, 26).getTime(), 'ru', now), '6 дней назад');
+    assert.equal(formatMessageAge(new Date(2026, 11, 25, 23, 59).getTime(), 'ru', now), '');
+    assert.equal(formatMessageAge(now.getTime() + 1, 'ru', now), '');
+    assert.equal(formatMessageAge('invalid', 'ru', now), '');
+    assert.equal(formatMessageAge(now.getTime(), 'en', now), 'Recently');
+    assert.equal(formatMessageAge(now.getTime(), 'uk', now), 'Нещодавно');
+    assert.equal(formatMessageAge(twoDaysAgo, 'uk', now), '2 дні тому');
+});
+
+test('message age counts calendar days across spring and autumn clock changes', () => {
+    const spring = new Date(2026, 2, 30);
+    assert.equal(formatMessageAge(new Date(2026, 2, 29).getTime(), 'ru', spring), '1 день назад');
+    const autumn = new Date(2026, 9, 26, 23);
+    assert.equal(formatMessageAge(new Date(2026, 9, 25).getTime(), 'ru', autumn), '1 день назад');
 });
 test('direct messages prefer Friends profile image and current participant presence', () => {
     const chat = { id: 'thread', members: [{ id: 'me' }, { id: 'other', avatar: 'photo', status: 'online' }] };

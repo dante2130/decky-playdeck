@@ -16,16 +16,24 @@ export function formatMessageDate(value, locale) {
     return parseMessageDate(value)?.toLocaleString(locale) ?? "";
 }
 
+const recentMessageLabels = { en: "Recently", ru: "Недавно", uk: "Нещодавно" };
+
+function localCalendarDay(date) {
+    // Map the local date to UTC midnight so daylight saving cannot change the day count.
+    const day = new Date(0);
+    return day.setUTCFullYear(date.getFullYear(), date.getMonth(), date.getDate());
+}
+
 export function formatMessageAge(value, locale, now = new Date()) {
     const date = parseMessageDate(value);
     if (!date || date > now)
         return "";
-    // Compare local calendar dates so daylight saving changes do not affect the day count.
-    const calendarDay = time => Date.UTC(time.getFullYear(), time.getMonth(), time.getDate());
-    const daysAgo = (calendarDay(now) - calendarDay(date)) / 86_400_000;
-    if (daysAgo < 7)
-        return new Intl.RelativeTimeFormat(locale, { numeric: daysAgo === 0 ? "auto" : "always" }).format(-daysAgo, "day");
-    return "";
+    const daysAgo = (localCalendarDay(now) - localCalendarDay(date)) / 86_400_000;
+    if (!(daysAgo >= 0 && daysAgo < 7))
+        return "";
+    return daysAgo === 0
+        ? recentMessageLabels[locale] ?? recentMessageLabels.en
+        : new Intl.RelativeTimeFormat(locale).format(-daysAgo, "day");
 }
 
 export function messageParticipant(member, profiles) {
