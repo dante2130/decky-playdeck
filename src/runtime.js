@@ -1,5 +1,5 @@
 import { attachPlayback } from "./attachment-playback.js";
-import { formatMessageAge, formatMessageDate, messageListPlayer, messageParticipant, scrollConversationHistory, createConversationParty } from "./message-presentation.js";
+import { conversationMessageRows, messageListPlayer, messageParticipant, scrollConversationHistory, createConversationParty } from "./message-presentation.js";
 import { installPartyBadge } from "./party-badge.js";
 import { installSteamMainMenuEntry } from "./steam-main-menu.js";
 import { partyMemberPresentation, bridgePeerState, partySpeakingMembers, readVoiceConnectionMode } from "./party-presentation.js";
@@ -1442,6 +1442,21 @@ function useTask() {
     return { run, busy, error: error ? translateError(error) : error, locale };
 }
 const rowStyles = `
+  .playdeck-day-divider {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, auto) minmax(0, 1fr);
+    align-items: center;
+    gap: 10px;
+    margin: 4px 0 8px;
+    color: #c3cad1;
+    font-size: 12px;
+    text-align: center;
+    overflow-wrap: anywhere;
+  }
+  .playdeck-day-divider::before, .playdeck-day-divider::after {
+    content: "";
+    border-top: 1px solid #535b64;
+  }
   .psn-social-header { margin: 0 12px 8px; padding: 12px; background: #23272a; border-radius: 8px; }
   .psn-social-profile { display: flex; align-items: center; gap: 10px; min-width: 0; }
   .psn-social-profile-avatar { flex: 0 0 42px; height: 42px; display: grid; place-items: center; position: relative; border-radius: 50%; background: #414846; font-weight: 700; }
@@ -1724,7 +1739,7 @@ function Conversation({ me, title, chat, profiles = [], onOpenParty, closeModal,
     const { run, busy, error, locale } = useTask();
     const voice = useSharedPartyVoice();
     const [createdParty, setCreatedParty] = SP_REACT.useState();
-    const [, updateMessageAges] = SP_REACT.useReducer(revision => revision + 1, 0);
+    const [, updateMessageDays] = SP_REACT.useReducer(revision => revision + 1, 0);
     const now = new Date();
     function openParty() {
         closeModal?.();
@@ -1768,7 +1783,7 @@ function Conversation({ me, title, chat, profiles = [], onOpenParty, closeModal,
             const midnight = new Date(current);
             midnight.setHours(24, 0, 0, 0);
             timer = setTimeout(() => {
-                updateMessageAges();
+                updateMessageDays();
                 scheduleMidnightUpdate();
             }, midnight.getTime() - current.getTime());
         }
@@ -1796,32 +1811,32 @@ function Conversation({ me, title, chat, profiles = [], onOpenParty, closeModal,
                 onKeyDown: event => scrollConversationHistory(history.current, event),
                 style: { flex: "1 1 auto", minHeight: 0, overflowY: "auto", scrollBehavior: "auto", overscrollBehavior: "contain", padding: 6 } },
                 !messages.length && SP_REACT.createElement("p", null, busy ? t("Loading conversation…") : t("No messages.")),
-                messages.map((item, index) => {
+                conversationMessageRows(messages, locale.language, now).map(({ item, dayLabel, time }, index) => {
                     const mine = item.sender === me;
-                    const date = formatMessageDate(item.date, locale.language);
-                    const age = formatMessageAge(item.date, locale.language, now);
                     const member = chat.members.find(player => player.id === item.sender);
                     const sender = messageParticipant({ id: item.sender, name: item.name ?? member?.name ?? t("Player"),
                         avatar: member?.avatar ?? item.avatar,
                         avatars: [...new Set([...(member?.avatars ?? []), ...(item.avatars ?? [])])] }, profiles);
                     const avatar = groupChat && SP_REACT.createElement(ProfileAvatar, { player: sender, compact: true, showPresence: false });
-                    return SP_REACT.createElement("div", { key: item.id || index, style: {
+                    return SP_REACT.createElement(SP_REACT.Fragment, { key: item.id || index },
+                        dayLabel && SP_REACT.createElement("div", { className: "playdeck-day-divider" },
+                            SP_REACT.createElement("span", null, dayLabel)),
+                        SP_REACT.createElement("div", { style: {
                             display: "flex", alignItems: "flex-start", gap: 8, marginBottom: 8,
                         } },
-                        !mine && avatar,
-                        SP_REACT.createElement("div", { style: { display: "flex", flexDirection: "column", flex: "1 1 0", minWidth: 0,
-                            alignItems: mine ? "flex-end" : "flex-start" } },
-                            !mine && item.name && SP_REACT.createElement("small", { style: { color: "#c3cad1" } }, item.name),
-                            SP_REACT.createElement("div", { "aria-label": mine ? t("You") : item.name ?? title, style: {
-                                    maxWidth: "85%", padding: "7px 11px", color: "#fff",
-                                    background: mine ? "#286c36" : "#353b42",
-                                    borderRadius: mine ? "13px 13px 3px 13px" : "13px 13px 13px 3px",
-                                    overflowWrap: "anywhere", whiteSpace: "pre-wrap",
-                                } }, item.text ?? (!item.attachments?.length ? t("Attachment or system message") : null),
-                                Boolean(item.attachments?.length) && SP_REACT.createElement(MessageAttachments, { chat, message: item })),
-                            date && SP_REACT.createElement("small", { style: { color: "#c3cad1" } },
-                                age ? `${date} · ${age}` : date)),
-                        mine && avatar);
+                            !mine && avatar,
+                            SP_REACT.createElement("div", { style: { display: "flex", flexDirection: "column", flex: "1 1 0", minWidth: 0,
+                                alignItems: mine ? "flex-end" : "flex-start" } },
+                                !mine && item.name && SP_REACT.createElement("small", { style: { color: "#c3cad1" } }, item.name),
+                                SP_REACT.createElement("div", { "aria-label": mine ? t("You") : item.name ?? title, style: {
+                                        maxWidth: "85%", padding: "7px 11px", color: "#fff",
+                                        background: mine ? "#286c36" : "#353b42",
+                                        borderRadius: mine ? "13px 13px 3px 13px" : "13px 13px 13px 3px",
+                                        overflowWrap: "anywhere", whiteSpace: "pre-wrap",
+                                    } }, item.text ?? (!item.attachments?.length ? t("Attachment or system message") : null),
+                                    Boolean(item.attachments?.length) && SP_REACT.createElement(MessageAttachments, { chat, message: item })),
+                                time && SP_REACT.createElement("small", { style: { color: "#c3cad1" } }, time)),
+                            mine && avatar));
                 })),
             error && SP_REACT.createElement("div", { role: "alert" }, error),
             SP_REACT.createElement(DFL.TextField, { label: t("Message"), value: draft, disabled: busy, inlineControls: SP_REACT.createElement(ChatIcon, { label: t("Send message"), disabled: busy || !draft.trim(), inline: true, onClick: () => void run(async () => {
