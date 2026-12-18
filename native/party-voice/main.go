@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/pion/dtls/v3"
 	"github.com/pion/logging"
+	"github.com/pion/rtp"
 	"github.com/pion/sdp/v3"
 	"github.com/pion/transport/v3/stdnet"
 	"github.com/pion/webrtc/v4"
@@ -87,6 +88,7 @@ func normalizeSonySDP(offer string, lookup func(string) (string, error)) (string
 }
 
 func (b *bridge) answerSony(offer string) (string, error) {
+	b.trace.offer(offer)
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	addresses := map[string]string{}
@@ -246,12 +248,17 @@ type event struct {
 type bridge struct {
 	sony, local    *webrtc.PeerConnection
 	sonyNetwork    *sonyICENetwork
-	mic, speaker   *webrtc.TrackLocalStaticRTP
+	mic            *webrtc.TrackLocalStaticRTP
+	speakerLock    sync.Mutex
+	speakers       []*speakerSlot
 	channels       map[int]*webrtc.DataChannel
 	events         []event
 	nextRemoteKey  int
 	eventLock      sync.Mutex
 	sent, received atomic.Uint64
+	trace          sourceTrace
+	speechLock     sync.Mutex
+	lastSpeech     map[*webrtc.TrackRemote]time.Time
 }
 
 func newPeer(clock uint32, loopback bool, sonyNetwork *sonyICENetwork) (*webrtc.PeerConnection, *webrtc.TrackLocalStaticRTP, error) {
@@ -343,9 +350,10 @@ func audioLevelID(extensions []webrtc.RTPHeaderExtensionParameter) uint8 {
 }
 
 func forward(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver, target *webrtc.TrackLocalStaticRTP, connection *webrtc.PeerConnection,
-	from, to uint32, count *atomic.Uint64,
+	from, to uint32, count *atomic.Uint64, timeline *speakerTimeline, observe func(*rtp.Packet, []byte),
 ) {
 	var clock timestampClock
+	var outputOffset *rtpOffset
 	sourceLevelID := audioLevelID(receiver.GetParameters().HeaderExtensions)
 	var targetLevelID uint8
 	var targetKnown bool
@@ -353,6 +361,10 @@ func forward(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver, target *we
 		packet, _, err := track.ReadRTP()
 		if err != nil {
 			return
+		}
+		level := packet.GetExtension(sourceLevelID)
+		if observe != nil {
+			observe(packet, level)
 		}
 		packet.Timestamp = clock.convert(packet.Timestamp, from, to)
 		if connection.ConnectionState() != webrtc.PeerConnectionStateConnected {
@@ -367,7 +379,6 @@ func forward(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver, target *we
 			}
 			targetKnown = true
 		}
-		level := packet.GetExtension(sourceLevelID)
 		// RTP extension IDs belong to each leg’s SDP negotiation.
 		packet.Extension = false
 		packet.Extensions = nil
@@ -375,7 +386,17 @@ func forward(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver, target *we
 		if targetLevelID != 0 && sourceLevelID != 0 && len(level) == 1 {
 			_ = packet.SetExtension(targetLevelID, level)
 		}
+		if timeline != nil {
+			if outputOffset == nil {
+				outputOffset = timeline.offset(packet, time.Now())
+			}
+			packet.SequenceNumber += outputOffset.sequence
+			packet.Timestamp += outputOffset.timestamp
+		}
 		if target.WriteRTP(packet) == nil {
+			if timeline != nil {
+				timeline.record(packet, time.Now())
+			}
 			count.Add(1)
 		}
 	}
@@ -443,10 +464,15 @@ func controlLogValue(key string, value any) any {
 	}
 }
 
-func logMediaAnnouncement(direction string, payload []byte) {
+func (b *bridge) logMediaAnnouncement(direction string, payload []byte) {
 	var message map[string]any
-	if json.Unmarshal(payload, &message) != nil {
+	decoder := json.NewDecoder(strings.NewReader(string(payload)))
+	decoder.UseNumber()
+	if decoder.Decode(&message) != nil {
 		return
+	}
+	if direction == "received" {
+		b.trace.control(message)
 	}
 	if message["type"] == "user_table_updated" {
 		summary, err := json.Marshal(controlLogValue("", message))
@@ -476,7 +502,7 @@ func (b *bridge) register(key int, dc *webrtc.DataChannel) {
 		if len(message.Data) > 65536 {
 			return
 		}
-		logMediaAnnouncement("received", message.Data)
+		b.logMediaAnnouncement("received", message.Data)
 		e := event{Type: "message", Key: key}
 		if message.IsString {
 			value := string(message.Data)
@@ -486,6 +512,30 @@ func (b *bridge) register(key int, dc *webrtc.DataChannel) {
 		}
 		b.push(e)
 	})
+}
+
+type speakingSource struct {
+	MID    string `json:"mid"`
+	Stream string `json:"stream"`
+	SSRC   uint32 `json:"ssrc"`
+}
+
+func (b *bridge) speakingSources() []speakingSource {
+	var sources []speakingSource
+	transceivers := b.sony.GetTransceivers()
+	b.speechLock.Lock()
+	defer b.speechLock.Unlock()
+	now := time.Now()
+	for _, transceiver := range transceivers {
+		if receiver := transceiver.Receiver(); receiver != nil {
+			for _, track := range receiver.Tracks() {
+				if now.Sub(b.lastSpeech[track]) < 300*time.Millisecond {
+					sources = append(sources, speakingSource{transceiver.Mid(), track.StreamID(), uint32(track.SSRC())})
+				}
+			}
+		}
+	}
+	return sources
 }
 
 func (b *bridge) exchange(commands []channelCommand) map[string]any {
@@ -510,10 +560,10 @@ func (b *bridge) exchange(commands []channelCommand) map[string]any {
 		case cmd.Type == "close":
 			dc.Close()
 		case cmd.Type == "send" && cmd.Text != nil:
-			logMediaAnnouncement("sent", []byte(*cmd.Text))
+			b.logMediaAnnouncement("sent", []byte(*cmd.Text))
 			dc.SendText(*cmd.Text)
 		case cmd.Type == "send":
-			logMediaAnnouncement("sent", cmd.Binary)
+			b.logMediaAnnouncement("sent", cmd.Binary)
 			dc.Send(cmd.Binary)
 		}
 	}
@@ -542,7 +592,7 @@ func (b *bridge) exchange(commands []channelCommand) map[string]any {
 	return map[string]any{
 		"events": events, "sent": b.sent.Load(), "received": b.received.Load(),
 		"state": b.sony.ConnectionState().String(), "remoteAudioReport": remoteAudioReport,
-		"iceState": b.sony.ICEConnectionState().String(),
+		"iceState": b.sony.ICEConnectionState().String(), "speakingSources": b.speakingSources(),
 	}
 }
 
@@ -589,6 +639,9 @@ func main() {
 }
 
 func (b *bridge) start(cmd command) (map[string]any, error) {
+	traceKey := uuid.New()
+	b.trace = sourceTrace{key: traceKey[:]}
+	b.lastSpeech = make(map[*webrtc.TrackRemote]time.Time)
 	network, err := stdnet.NewNet()
 	if err != nil {
 		return nil, fmt.Errorf("create Sony ICE network: %w", err)
@@ -604,9 +657,13 @@ func (b *bridge) start(cmd command) (map[string]any, error) {
 	b.sony.SCTP().Transport().OnStateChange(func(state webrtc.DTLSTransportState) {
 		fmt.Fprintf(os.Stderr, "Sony relay DTLS: %s\n", state)
 	})
-	b.local, b.speaker, err = newPeer(48000, true, nil)
+	var firstSpeaker *webrtc.TrackLocalStaticRTP
+	b.local, firstSpeaker, err = newPeer(48000, true, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create local Steam connection: %w", err)
+	}
+	if err := b.prepareSpeakers(cmd.LocalOffer, firstSpeaker); err != nil {
+		return nil, err
 	}
 	b.sony.OnDataChannel(func(dc *webrtc.DataChannel) {
 		b.eventLock.Lock()
@@ -617,11 +674,32 @@ func (b *bridge) start(cmd command) (map[string]any, error) {
 		b.register(key, dc)
 	})
 	b.local.OnTrack(func(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
-		forward(track, receiver, b.mic, b.sony, 48000, 16000, &b.sent)
+		forward(track, receiver, b.mic, b.sony, 48000, 16000, &b.sent, nil, nil)
 	})
 	// Sony's primary bridge audio stream uses its negotiated 16 kHz RTP clock.
 	b.sony.OnTrack(func(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
-		forward(track, receiver, b.speaker, b.local, 16000, 48000, &b.received)
+		fmt.Fprintf(os.Stderr, "Sony downlink received: stream ID present=%t, RTP audio level negotiated=%t\n",
+			track.StreamID() != "" && track.StreamID() != "-", audioLevelID(receiver.GetParameters().HeaderExtensions) != 0)
+		slot := b.acquireSpeaker()
+		if slot == nil {
+			fmt.Fprintln(os.Stderr, "Sony downlink has no independent Steam audio track")
+			return
+		}
+		defer b.releaseSpeaker(slot)
+		traceRTP := b.traceRTP(receiver, track)
+		forward(track, receiver, slot.track, b.local, 16000, 48000, &b.received, &slot.timeline, func(packet *rtp.Packet, level []byte) {
+			traceRTP(packet)
+			// RFC 6464 encodes attenuation in the low seven bits. Below
+			// 42 dB corresponds to an amplitude above Steam's 0.008 threshold.
+			if len(level) == 1 && level[0]&0x7f <= 41 {
+				b.speechLock.Lock()
+				b.lastSpeech[track] = time.Now()
+				b.speechLock.Unlock()
+			}
+		})
+		b.speechLock.Lock()
+		delete(b.lastSpeech, track)
+		b.speechLock.Unlock()
 	})
 	localAnswer, err := answer(b.local, cmd.LocalOffer)
 	if err != nil {
