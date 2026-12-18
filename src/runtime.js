@@ -1,3 +1,4 @@
+import { attributedBridgeSpeakers, bridgeVoiceBindings, sonyDownlinkAssignments, subscribedSonyBindings } from "./bridge-speakers.js";
 import { attachPlayback } from "./attachment-playback.js";
 import { conversationMessageRows, messageListPlayer, messageParticipant, scrollConversationHistory, createConversationParty } from "./message-presentation.js";
 import { installPartyBadge } from "./party-badge.js";
@@ -383,6 +384,12 @@ function closePeer(peer) {
     peer.clockWorker?.terminate();
     peer.opusPlayback?.close();
     peer.voiceMonitor?.close();
+    for (const { audio, monitor } of peer.nativePlayback?.values() ?? []) {
+        monitor?.close();
+        audio.pause();
+        audio.srcObject = null;
+    }
+    peer.nativePlayback?.clear();
     peer.audio.pause();
     peer.audio.srcObject = null;
 }
@@ -471,8 +478,9 @@ async function samplePartySpeakers(call) {
         const report = await peer.connection.getStats().catch(() => undefined);
         if (call.peers.get(id) !== peer)
             return;
+        const browserSources = [];
         const remote = call.mode === "server" ? call.bridgeSpeaker : id;
-        if (remote && (peer.voiceMonitor?.speaking() || performance.now() - peer.lastDecodedSpeech < 300))
+        if (remote && (peer.voiceMonitor?.speaking() || [...(peer.nativePlayback?.values() ?? [])].some(({ monitor }) => monitor?.speaking()) || performance.now() - peer.lastDecodedSpeech < 300))
             speakers.add(remote);
         report?.forEach(stat => {
             if ((stat.kind ?? stat.mediaType) !== "audio" || !(stat.audioLevel > speakerLevel))
@@ -482,13 +490,27 @@ async function samplePartySpeakers(call) {
             if (stat.type === "inbound-rtp" && remote)
                 speakers.add(remote);
         });
-        if (remote && peer.connection.getReceivers().some(receiver =>
-            receiver.track.kind === "audio" && receiver.getSynchronizationSources().some(source => {
+        for (const { receiver, mid } of peer.connection.getTransceivers()) {
+            if (receiver.track.kind !== "audio")
+                continue;
+            for (const source of receiver.getSynchronizationSources()) {
                 const timestamp = source.timestamp > performance.timeOrigin ? source.timestamp - performance.timeOrigin : source.timestamp;
                 const age = performance.now() - timestamp;
-                return age >= 0 && age < 250 && source.audioLevel > speakerLevel;
-            })))
-            speakers.add(remote);
+                if (!(age >= 0 && age < 250 && source.audioLevel > speakerLevel))
+                    continue;
+                if (remote)
+                    speakers.add(remote);
+                browserSources.push({ mid, stream: peer.voiceStreams.get(receiver), ssrc: source.source });
+            }
+        }
+        const attribution = call.bridgeAttribution;
+        if (attribution) {
+            const sources = attribution.native
+                ? performance.now() - attribution.sampledAt < 500 ? attribution.sources : []
+                : browserSources;
+            for (const account of attributedBridgeSpeakers(sources, attribution.bindings))
+                speakers.add(account);
+        }
     }));
     return [...speakers].sort();
 }
@@ -609,7 +631,7 @@ function usePartyVoice() {
             configuration.encodedInsertableStreams = true;
         const connection = new RTCPeerConnection(configuration);
         const audio = new Audio();
-        const peer = { connection, audio };
+        const peer = { connection, audio, nativePlayback: nativeAudio ? new Map() : undefined };
         if (legacyClock && call.audioContext) {
             peer.opusPlayback = createOpusPlayback(call.audioContext, audio, () => { peer.decodingOpus = true; },
                 () => { peer.lastDecodedSpeech = performance.now(); });
@@ -626,6 +648,7 @@ function usePartyVoice() {
             updateStatus(call);
         };
         const attachedReceivers = new WeakSet();
+        peer.voiceStreams = new WeakMap();
         function attachClock(receiver) {
             if (attachedReceivers.has(receiver))
                 return;
@@ -662,10 +685,22 @@ function usePartyVoice() {
             if (track.kind !== "audio" || active.current !== call)
                 return;
             attachClock(receiver);
-            audio.srcObject = streams[0] ?? new MediaStream([track]);
-            peer.voiceMonitor?.close();
-            peer.voiceMonitor = monitorVoice(call.monitorContext, new MediaStream([track]));
-            void audio.play().catch(() => {
+            peer.voiceStreams.set(receiver, streams.length === 1 ? streams[0].id : undefined);
+            let output = audio;
+            if (nativeAudio) {
+                const previous = peer.nativePlayback.get(receiver);
+                previous?.monitor?.close();
+                output = previous?.audio ?? new Audio();
+                output.srcObject = new MediaStream([track]);
+                peer.nativePlayback.set(receiver, {
+                    audio: output, monitor: monitorVoice(call.monitorContext, output.srcObject),
+                });
+            } else {
+                audio.srcObject = streams[0] ?? new MediaStream([track]);
+                peer.voiceMonitor?.close();
+                peer.voiceMonitor = monitorVoice(call.monitorContext, new MediaStream([track]));
+            }
+            void output.play().catch(() => {
                 if (active.current === call)
                     void stop(t("Steam blocked party audio playback."));
             });
@@ -703,6 +738,10 @@ function usePartyVoice() {
         let nativeAnswer;
         if (useNative && /opus\/16000\/2/i.test(offer)) {
             peer = createPeer(call, "bridge", stream, true);
+            // Sony parties have up to 16 members, including the local microphone.
+            // Its sendrecv transceiver also receives one remote source.
+            for (let slot = 1; slot < 15; slot++)
+                peer.connection.addTransceiver("audio", { direction: "recvonly" });
             await peer.connection.setLocalDescription(await peer.connection.createOffer());
             await gatherCandidates(peer.connection);
             if (active.current !== call)
@@ -766,7 +805,7 @@ function usePartyVoice() {
                 onOpen();
             control.onmessage = ({ data }) => {
                 const message = typeof data === "string" ? data : new TextDecoder().decode(data);
-                if (control.readyState !== "open")
+                if (control.readyState !== "open" || controlPeers.get(id) !== entry)
                     return;
                 if (message !== "hello") {
                     if (message.length > 65536)
@@ -774,6 +813,7 @@ function usePartyVoice() {
                     try {
                         const update = JSON.parse(message);
                         if (update.type === "user_table_updated" && update.peer?.bridge_peer_id === id) {
+                            entry.voiceBindings = bridgeVoiceBindings(update.peer);
                             const accounts = (update.peer.users ?? []).map(user => String(user.account_id ?? "").replace(/^0+(?=\d)/, "")).filter(Boolean);
                             if (accounts.length)
                                 peerAccounts.set(id, accounts);
@@ -832,6 +872,7 @@ function usePartyVoice() {
         let offerUpdated = false;
         let pendingOffer;
         let answeredOffer = offer;
+        let downlinks = sonyDownlinkAssignments(offer);
         let peersChanged = true;
         let refreshPeersAt = 0;
         let subscribed;
@@ -853,6 +894,7 @@ function usePartyVoice() {
                 channel.send(request);
             else
                 channel.send(new TextEncoder().encode(request));
+            call.bridgeAttribution = undefined;
             subscribed = peers;
             subscription = "pending";
             sentAsText = asText;
@@ -933,6 +975,8 @@ function usePartyVoice() {
         let nativeConnected = false;
         while (active.current === call) {
             const nativeStats = await native?.exchange();
+            const sampledAt = performance.now();
+            let speakingSources = nativeStats?.speakingSources ?? [];
             if (active.current !== call)
                 return;
             if (nativeStats?.state === "connected" && peer.connection.connectionState === "connected") {
@@ -1043,8 +1087,11 @@ function usePartyVoice() {
                 if (active.current !== call)
                     return;
                 if (refreshed !== answeredOffer) {
+                    call.bridgeAttribution = undefined;
+                    speakingSources = [];
                     await applyOffer(refreshed);
                     answeredOffer = refreshed;
+                    downlinks = sonyDownlinkAssignments(refreshed);
                     for (const entry of controlPeers.values()) {
                         if (entry.ready)
                             entry.announceAt = Date.now() + 1000;
@@ -1091,6 +1138,14 @@ function usePartyVoice() {
                 receiveClock = Math.round(ticks / (source.timestamp - lastSource.timestamp));
                 lastSource = source;
             }
+            call.bridgeAttribution = subscription === "accepted" ? {
+                native: Boolean(native), sampledAt, sources: speakingSources,
+                bindings: [...subscribedSonyBindings(downlinks, subscribed, peerAccounts),
+                    ...subscribed.flatMap(id => {
+                        const entry = controlPeers.get(id);
+                        return entry?.channel.readyState === "open" ? entry.voiceBindings ?? [] : [];
+                    })],
+            } : undefined;
             const states = {};
             // A single bridge peer can carry multiple users. Require an exact mapping or a one-person roster.
             const bridgeAccounts = subscribed?.length === 1 ? peerAccounts.get(subscribed[0]) : undefined;

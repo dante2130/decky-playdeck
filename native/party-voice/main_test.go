@@ -47,6 +47,17 @@ func TestBridgeRelaysOpusAndControl(t *testing.T) {
 		}
 		return pc.LocalDescription().SDP
 	}
+	if _, err := steam.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio,
+		webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly}); err != nil {
+		t.Fatal(err)
+	}
+	secondMic, err := webrtc.NewTrackLocalStaticRTP(sonyMic.Codec(), "second-mic", "second-stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sony.AddTrack(secondMic); err != nil {
+		t.Fatal(err)
+	}
 	steamOffer, sonyOffer := makeOffer(steam), makeOffer(sony)
 	sonyOffer = strings.ReplaceAll(sonyOffer, "IN IP4 0.0.0.0", "IN 172.30.36.136 IP4")
 	bridge := &bridge{channels: make(map[int]*webrtc.DataChannel)}
@@ -58,8 +69,8 @@ func TestBridgeRelaysOpusAndControl(t *testing.T) {
 	if !strings.Contains(result["answer"].(string), "a=msid:- ") {
 		t.Fatal("Sony answer is missing its streamless microphone track binding")
 	}
-	packets := func(pc *webrtc.PeerConnection) chan uint32 {
-		output := make(chan uint32, 16)
+	packets := func(pc *webrtc.PeerConnection) chan rtp.Header {
+		output := make(chan rtp.Header, 16)
 		pc.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
 			for {
 				packet, _, err := track.ReadRTP()
@@ -67,7 +78,7 @@ func TestBridgeRelaysOpusAndControl(t *testing.T) {
 					return
 				}
 				select {
-				case output <- packet.Timestamp:
+				case output <- packet.Header:
 				default:
 				}
 			}
@@ -80,9 +91,10 @@ func TestBridgeRelaysOpusAndControl(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	expect := func(packets chan uint32, previous uint32, delta uint32) {
+	expect := func(packets chan rtp.Header, previous uint32, delta uint32) {
 		select {
-		case timestamp := <-packets:
+		case header := <-packets:
+			timestamp := header.Timestamp
 			if timestamp != previous+delta {
 				t.Fatalf("timestamp = %d, expected %d", timestamp, previous+delta)
 			}
@@ -97,15 +109,27 @@ func TestBridgeRelaysOpusAndControl(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	sonyLevelID := audioLevelID(sony.GetSenders()[0].GetParameters().HeaderExtensions)
+	if sonyLevelID == 0 {
+		t.Fatal("Sony test peer did not negotiate RTP audio level")
+	}
 	for i := uint16(0); i < 2; i++ {
-		for track, step := range map[*webrtc.TrackLocalStaticRTP]uint32{steamMic: 1920, sonyMic: 640} {
-			err := track.WriteRTP(&rtp.Packet{Header: rtp.Header{Version: 2, SequenceNumber: 100 + i, Timestamp: 10000 + uint32(i)*step}, Payload: []byte{0xf8, 0xff, 0xfe}})
-			if err != nil {
+		for track, step := range map[*webrtc.TrackLocalStaticRTP]uint32{steamMic: 1920, sonyMic: 640, secondMic: 640} {
+			packet := &rtp.Packet{Header: rtp.Header{Version: 2, SequenceNumber: 100 + i, Timestamp: 10000 + uint32(i)*step}, Payload: []byte{0xf8, 0xff, 0xfe}}
+			if track == secondMic {
+				packet.SequenceNumber += 20000
+			}
+			if track == sonyMic {
+				if err := packet.SetExtension(sonyLevelID, []byte{20}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := track.WriteRTP(packet); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
-	for len(atSony) < 2 || len(atSteam) < 2 {
+	for len(atSony) < 2 || len(atSteam) < 4 {
 		if time.Now().After(deadline) {
 			t.Fatal("local WebRTC peers did not receive audio")
 		}
@@ -113,8 +137,24 @@ func TestBridgeRelaysOpusAndControl(t *testing.T) {
 	}
 	expect(atSony, 10000, 0)
 	expect(atSony, 10000, 640)
-	expect(atSteam, 10000, 0)
-	expect(atSteam, 10000, 1920)
+	streams := make(map[uint32][]rtp.Header)
+	for i := 0; i < 4; i++ {
+		header := <-atSteam
+		streams[header.SSRC] = append(streams[header.SSRC], header)
+	}
+	if len(streams) != 2 {
+		t.Fatalf("independent Sony sources reached Steam on %d SSRCs, want 2", len(streams))
+	}
+	for _, headers := range streams {
+		if len(headers) != 2 || headers[1].SequenceNumber != headers[0].SequenceNumber+1 ||
+			headers[1].Timestamp-headers[0].Timestamp != 1920 {
+			t.Fatalf("unexpected audio sequence on Steam sender: %+v", headers)
+		}
+	}
+	sources := bridge.exchange(nil)["speakingSources"].([]speakingSource)
+	if len(sources) != 1 || sources[0].MID != "0" || sources[0].SSRC == 0 {
+		t.Fatalf("expected speech from Sony MID 0, got %+v", sources)
+	}
 
 	received := make(chan string, 1)
 	sony.OnDataChannel(func(channel *webrtc.DataChannel) {
