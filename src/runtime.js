@@ -1,3 +1,4 @@
+import { bridgePublicationRequest, controlPublicationRefresh, sonyPeerRelay } from "./bridge-publication.js";
 import { attributedBridgeSpeakers, bridgeVoiceBindings, sonyDownlinkAssignments, subscribedSonyBindings } from "./bridge-speakers.js";
 import { attachPlayback } from "./attachment-playback.js";
 import { conversationMessageRows, messageListPlayer, messageParticipant, scrollConversationHistory, createConversationParty } from "./message-presentation.js";
@@ -791,10 +792,17 @@ function usePartyVoice() {
         const peerFirstSeen = new Map();
         const openPeerAfter = new Map();
         function registerPeerControl(id, control, openedLocally) {
-            const entry = { channel: control, openedLocally, ready: false, announced: false, helloAttempts: 0 };
+            const previous = controlPeers.get(id);
+            const entry = {
+                channel: control, openedLocally, ready: false, announced: false, helloAttempts: 0,
+                replacingOpenChannel: Boolean(previous?.opened || previous?.replacingOpenChannel),
+            };
             controlPeers.set(id, entry);
             control.binaryType = "arraybuffer";
             function onOpen() {
+                if (controlPeers.get(id) !== entry || entry.opened)
+                    return;
+                entry.opened = true;
                 const now = Date.now();
                 entry.helloAt = now + (openedLocally ? 3000 : 0);
                 // An open relay can deliver the announcement even if the hello reply was lost.
@@ -908,15 +916,13 @@ function usePartyVoice() {
                 const event = JSON.parse(typeof data === "string" ? data : new TextDecoder().decode(data));
                 const type = event.eventType ?? event.type;
                 if (type === "dataChannelCreated") {
-                    const { peer: remote, dataChannel: relay } = event.payload ?? event;
-                    const sid = typeof relay?.sid === "number" || /^\d+$/.test(relay?.sid ?? "") ? Number(relay.sid) : NaN;
-                    const id = remote?.peerId;
-                    if (typeof id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(id) && id !== bridgePeer &&
-                        relay?.label === `${bridgePeer}_0` && Number.isInteger(sid) &&
-                        sid >= 0 && sid < 65535 &&
-                        [0, 1, 128, 129].includes(relay.channelType)) {
+                    const replacement = sonyPeerRelay(event, bridgePeer);
+                    if (replacement) {
+                        const { id, sid, relay } = replacement;
                         const previous = controlPeers.get(id);
-                        if (previous?.channel.id !== sid && !previous?.ready) {
+                        const current = previous?.channel.readyState;
+                        if (!previous || current === "closed" ||
+                            (current !== "closing" && previous.channel.id !== sid && !previous.ready)) {
                             const control = createChannel(`${id}_0`, {
                                 negotiated: true,
                                 id: sid,
@@ -1046,8 +1052,14 @@ function usePartyVoice() {
                         openPeerAfter.set(id, Date.now() + (waitsForPeer ? 6000 : identity ? 0 : 3000));
                     }
                 }
-                if (JSON.stringify(subscribed) !== JSON.stringify(mediaSubscriptionPeers) && channel.readyState === "open") {
-                    requestSubscription(mediaSubscriptionPeers, sentAsText && subscription === "accepted");
+                if (channel.readyState === "open") {
+                    const publication = bridgePublicationRequest(mediaSubscriptionPeers, subscribed, controlPeers,
+                        subscription, Date.now());
+                    if (publication) {
+                        requestSubscription(publication.peers, sentAsText && subscription === "accepted");
+                        for (const entry of publication.announced)
+                            entry.republishAt = undefined;
+                    }
                 }
             }
             if (channel.readyState === "open") {
@@ -1068,6 +1080,7 @@ function usePartyVoice() {
                         if (entry.announceAt !== undefined && now >= entry.announceAt) {
                             announceMicrophone(entry.channel);
                             entry.announceAt = undefined;
+                            controlPublicationRefresh(entry, now);
                         }
                     }
                 }
@@ -1550,12 +1563,15 @@ const rowStyles = `
   .psn-social-player { display: flex; gap: 7px; align-items: center; min-width: 0; width: 100%; text-align: left; }
   .psn-social-player-avatar { width: 36px; height: 36px; flex: 0 0 36px; display: grid; place-items: center; position: relative; border-radius: 50%; background: #414846; color: #fff; font-size: 16px; font-weight: 700; }
   .psn-social-avatar-muted { position: absolute; inset: 0; z-index: 2; border-radius: 50%; background: #0e141ba6; color: white; display: grid; place-items: center; }
-  .psn-social-party-member { padding: 6px 4px; border-radius: 4px; }
+  .psn-social-party-member { min-width: 0; padding: 6px 4px; border-radius: 4px; }
   .psn-social-party-member.psn-social-you { background: rgba(102, 192, 244, 0.14); box-shadow: inset 2px 0 0 #66c0f4; }
   .psn-social-party-member.psn-social-speaking :is(.psn-social-player-avatar, .psn-social-profile-avatar) { box-shadow: 0 0 0 2px #0070cc; }
-  .psn-social-party-member .psn-social-player { gap: 10px; }
-  .psn-social-party-member .psn-social-player-copy strong { font-weight: 700; }
-  .psn-social-party-member .psn-social-player-copy { line-height: 1.4; }
+  .psn-social-party-member .psn-social-player {
+    display: grid;
+    grid-template-columns: 36px minmax(0, 1fr);
+    grid-auto-flow: column;
+    gap: 10px;
+  }
   .psn-social-player-avatar img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; border-radius: inherit; }
   .psn-social-group-avatar { position: relative; width: 40px; height: 40px; flex: 0 0 40px; }
   .psn-social-group-avatar .psn-social-player-avatar { width: 24px; height: 24px; flex-basis: 24px; font-size: 11px; box-shadow: 0 0 0 1px #25282c; }
@@ -1563,6 +1579,13 @@ const rowStyles = `
   .psn-social-player-copy > * { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .psn-social-player-copy strong { font-size: 14px; font-weight: 650; }
   .psn-social-player-subtitle { font-size: 12px; color: #c3cad1; }
+  .psn-social-party-member .psn-social-player-copy > * { white-space: normal; overflow-wrap: anywhere; }
+  .psn-social-party-member .psn-social-player-copy strong { font-weight: 700; }
+  .psn-social-party-member .psn-social-party-game {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+  }
   .psn-social-entry:is(:focus, :focus-visible, .gpfocus) .psn-social-player-subtitle { color: inherit; }
   .psn-social-presence { position: absolute; right: -1px; bottom: -1px; width: 12px; height: 12px; border: 2px solid #25282c; border-radius: 50%; box-sizing: border-box; }
 `;
@@ -1636,13 +1659,16 @@ function PartyCreateButtons({ disabled, create }) {
             SP_REACT.createElement("path", { d: "M3 21v-3a6 6 0 0112 0v3m1-17a3 3 0 010 6m2 4a5 5 0 013 4v3" })));
 }
 function PartyMemberRow({ player, action }) {
+    const status = player.detail ? t(player.detail) : t(playerPresence(player));
     return SP_REACT.createElement("div", { className: `psn-social-party-member${player.self ? " psn-social-you" : ""}${player.speaking ? " psn-social-speaking" : ""}` },
         SP_REACT.createElement("span", { className: "psn-social-player" },
             SP_REACT.createElement(ProfileAvatar, { player, showPresence: true }),
             SP_REACT.createElement("span", { className: "psn-social-player-copy" },
-                SP_REACT.createElement("strong", { "aria-label": player.speaking ? t("{name}, speaking", { name: player.name }) : undefined }, player.name),
-                SP_REACT.createElement("span", { className: "psn-social-player-subtitle", role: "status" },
-                    (player.detail ? t(player.detail) : undefined) ?? [t(playerPresence(player)), player.game].filter(Boolean).join(" · "))),
+                SP_REACT.createElement("strong", { title: player.name, "aria-label": player.speaking ? t("{name}, speaking", { name: player.name }) : undefined }, player.name),
+                SP_REACT.createElement("span", { className: "psn-social-player-subtitle", role: "status" }, status),
+                !player.detail && player.game && SP_REACT.createElement("span", {
+                    className: "psn-social-player-subtitle psn-social-party-game", title: player.game,
+                }, player.game)),
             action));
 }
 function PlayerRow({ player, detail, action, secondaryAction, disabled }) {
@@ -2248,7 +2274,7 @@ function SocialPanel({ initialTab = "Friends", settingsOnOpen = false, onOpenPar
                         onClick: () => partyAction(async () => { await api.join(party.id); return party.id; }, t("Party joined."), true) },
                         SP_REACT.createElement("path", { d: "M14 4h6v16h-6M3 12h12m-4-4 4 4-4 4" }));
                     return SP_REACT.createElement(DFL.PanelSectionRow, { key: party.id },
-                        SP_REACT.createElement(DFL.Focusable, { "flow-children": "column", style: { display: "grid", gap: 4 } },
+                        SP_REACT.createElement(DFL.Focusable, { "flow-children": "column", style: { display: "grid", gridTemplateColumns: "minmax(0, 1fr)", minWidth: 0, gap: 4 } },
                             SP_REACT.createElement("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 } },
                                 SP_REACT.createElement("h2", { style: { fontSize: 14, margin: 0 } }, party.name || t("Party")),
                                 member ? SP_REACT.createElement(DFL.Focusable, { "flow-children": "row", style: { display: "flex", gap: 4 } },
